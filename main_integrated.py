@@ -6,6 +6,7 @@ import time
 
 import cv2
 
+from audio_video_recorder import AudioVideoRecorder
 from experiment_data import ExperimentDataLogger, ExperimentMetrics, TrialRecord
 
 from hri_http_sender import GetRobotState, SendHoldFinished, SendPassGoal, SetReviewPending
@@ -213,15 +214,56 @@ def main() -> None:
     print(f"[DATA RAW CSV] {data_logger.raw_path}")
     print(f"[DATA SUMMARY CSV] {data_logger.summary_path}")
     print(f"[DATA SHOULDER TIMESERIES CSV] {data_logger.shoulder_timeseries_path}")
+
+    recording_output_dir = os.path.join(
+        RESULT_DIR,
+        data_logger.participant_id,
+        data_logger.condition_name,
+    )
+    worker_recorder = AudioVideoRecorder(
+        recording_output_dir,
+        fps=20.0,
+        filename_prefix="worker_camera",
+    )
+    print(f"[WORKER RECORDING OUTPUT] {recording_output_dir}")
     
     review_cycle_result = None
     waiting_for_chair_confirmation = False
     current_target_floor_height_m = 0.0
     current_target_shoulder_angle_deg = INITIAL_SHOULDER_ANGLE_DEG
     trial_count = 0
+    robot_state = "UNKNOWN"
     experiment_start_time = 0.0
     finalized = False
     cycle_target_shoulder_angle_deg = INITIAL_SHOULDER_ANGLE_DEG
+
+    def publish_worker_frame() -> None:
+        """Show and record the posture-annotated worker camera frame."""
+        display_frame = frame.copy()
+        angle = posture_sample.shoulder_angle_deg
+        angle_label = f"{angle:.1f} deg" if posture_sample.visibility_ok and angle is not None else "N/A"
+        elbow = posture_sample.elbow_angle_deg
+        elbow_label = f"{elbow:.1f} deg" if posture_sample.visibility_ok and elbow is not None else "N/A"
+        model_elbow_target_deg = expected_elbow_angle_deg(current_target_shoulder_angle_deg)
+        overlays = (
+            (f"HRI State: {robot_state}", 40, (0, 255, 0)),
+            (f"Robot State: {robot_state}", 70, (255, 220, 0)),
+            (f"Trial: {trial_count} / {MAX_TRIALS}", 100, (255, 255, 0)),
+            (f"Posture Angle: {angle_label}", 130, (0, 255, 255)),
+            (f"Target Shoulder Angle: {current_target_shoulder_angle_deg:.1f} deg", 165, (0, 255, 255)),
+            (f"Elbow Angle: {elbow_label}", 200, (255, 200, 0)),
+            (f"Target Elbow Angle (model): {model_elbow_target_deg:.1f} deg", 235, (255, 200, 0)),
+        )
+        for label, y, color in overlays:
+            cv2.putText(display_frame, label, (20, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7, color, 2, cv2.LINE_AA)
+        if robot_state == "AT_TASK" and waiting_for_chair_confirmation:
+            cv2.putText(display_frame, "Move chair to work position, then press C", (20, 415),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(display_frame, "[Manual Override] C: Start | SPACE: Done | Q/ESC: Stop", (20, 450),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 200, 200), 2, cv2.LINE_AA)
+        worker_recorder.submit_frame(display_frame)
+        cv2.imshow(DISPLAY_WINDOW_NAME, display_frame)
 
     def log_shoulder_timeline_sample(posture_sample, dt_s: float) -> None:
         """Cycle 누적에 쓰인 같은 프레임·같은 dt를 원본 시계열로 저장한다."""
@@ -454,6 +496,7 @@ def main() -> None:
             )
 
         metrics.finish_experiment(reason)
+        publish_worker_frame()
         if reason == "manual_stop":
             print("[MANUAL STOP] Q/ESC input detected.")
             speak_and_wait("사용자 중단으로 실험을 종료합니다.")
@@ -505,6 +548,9 @@ def main() -> None:
 
         if say_goodbye:
             speak_and_wait("수고하셨습니다. 실험이 종료되었습니다.")
+        worker_video_path = worker_recorder.close()
+        if worker_video_path is not None:
+            print(f"[WORKER RECORDING] {worker_video_path}")
         tts_speaker.stop()
 
     def resolve_returning_pose_target(cycle_result) -> dict:
@@ -790,11 +836,12 @@ def main() -> None:
             else "N/A"
         )
 
-        cv2.putText(frame, "Press S to start experiment", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        cv2.putText(frame, "Q/ESC: Stop", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 200), 2)
-        cv2.putText(frame, f"Posture Angle: {posture_angle:.1f} deg", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(frame, f"Elbow Angle: {elbow_label}", (20, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
-        cv2.imshow(DISPLAY_WINDOW_NAME, frame)
+        preview_frame = frame.copy()
+        cv2.putText(preview_frame, "Press S to start experiment", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.putText(preview_frame, "Q/ESC: Stop", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 200), 2)
+        cv2.putText(preview_frame, f"Posture Angle: {posture_angle:.1f} deg", (20, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+        cv2.putText(preview_frame, f"Elbow Angle: {elbow_label}", (20, 145), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
+        cv2.imshow(DISPLAY_WINDOW_NAME, preview_frame)
 
         start_key = cv2.waitKey(10) & 0xFF
         if start_key in (ord("s"), ord("S")):
@@ -817,6 +864,8 @@ def main() -> None:
         return
 
     initial_payload = initial_pose.to_pass_goal_dict(msg="Initial Trial Setup")
+    worker_recorder.start()
+    publish_worker_frame()
     save_pass_goal_json(initial_payload, "initial_pass_goal")
     speak("실험을 시작 하겠습니다.")
     SendPassGoal(initial_payload)
@@ -826,7 +875,6 @@ def main() -> None:
 
     experiment_start_time = time.time()
     key = -1
-    robot_state = "UNKNOWN"
     previous_robot_state = None
     next_robot_state_poll_time = 0.0
 
@@ -858,13 +906,6 @@ def main() -> None:
 
         posture_sample = posture_estimator.process_frame(frame)
         entered_phase = robot_state != previous_robot_state
-        posture_angle = posture_sample.shoulder_angle_deg if posture_sample.shoulder_angle_deg is not None else 0.0
-        elbow_label = (
-            f"{posture_sample.elbow_angle_deg:.1f} deg"
-            if posture_sample.elbow_angle_deg is not None
-            else "N/A"
-        )
-        model_elbow_target_deg = expected_elbow_angle_deg(current_target_shoulder_angle_deg)
 
         match robot_state:
             case "PICKING" | "IDLE" | "UNKNOWN":
@@ -1029,36 +1070,7 @@ def main() -> None:
                 # Other robot states only keep the display alive.
                 pass
 
-        phase_label = robot_state
-
-        cv2.putText(frame, f"HRI State: {phase_label}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-        cv2.putText(frame, f"Robot State: {robot_state}", (20, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 220, 0), 2)
-        cv2.putText(frame, f"Trial: {trial_count} / {MAX_TRIALS}", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
-        cv2.putText(frame, f"Posture Angle: {posture_angle:.1f} deg", (20, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(frame, f"Target Shoulder Angle: {current_target_shoulder_angle_deg:.1f} deg", (20, 165), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        cv2.putText(frame, f"Elbow Angle: {elbow_label}", (20, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
-        cv2.putText(frame, f"Target Elbow Angle (model): {model_elbow_target_deg:.1f} deg", (20, 235), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 200, 0), 2)
-        if robot_state == "AT_TASK" and waiting_for_chair_confirmation:
-            cv2.putText(
-                frame,
-                "Move chair to work position, then press C",
-                (20, 415),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2,
-            )
-        cv2.putText(
-            frame,
-            "[Manual Override] C: Start | SPACE: Done | Q/ESC: Stop",
-            (20, 450),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 200, 200),
-            2,
-        )
-
-        cv2.imshow(DISPLAY_WINDOW_NAME, frame)
+        publish_worker_frame()
         key = cv2.waitKey(10) & 0xFF
         previous_robot_state = robot_state
 
